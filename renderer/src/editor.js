@@ -3,6 +3,8 @@ import { Crepe } from '@milkdown/crepe';
 import { autoPair, pairBackspace, pasteBehaviour, ltrIslands } from './typing.js';
 import { pmSearchPlugin, cmSearchExtension } from './search.js';
 import { tableCellSchema, tableHeaderSchema } from '@milkdown/kit/preset/gfm';
+import { headingIdGenerator } from '@milkdown/kit/preset/commonmark';
+import { Fragment } from '@milkdown/kit/prose/model';
 import { textColorPlugins } from './textcolor.js';
 import { ICON } from './ui.js';
 import { GOOGLE_ICON, TRANSLATE_ICON } from './translate.js';
@@ -31,7 +33,43 @@ const naturalAlign = (schema) => schema.extendSchema((prev) => (ctx) => {
   };
 });
 import { $prose, replaceAll, getHTML } from '@milkdown/kit/utils';
-import { editorViewCtx, parserCtx, serializerCtx } from '@milkdown/kit/core';
+import {
+  editorViewCtx, parserCtx, serializerCtx, editorStateOptionsCtx,
+  ConfigReady, InitReady, SchemaReady, CommandsReady, KeymapReady, ParserReady, SerializerReady,
+  EditorStateReady, PasteRulesReady, EditorViewReady,
+} from '@milkdown/kit/core';
+
+// Milkdown gives every startup stage 3 seconds and then rejects `create()`. Parsing and drawing a
+// very large document (tens of thousands of blocks) takes longer than that, so the tab never opened.
+// The limit only exists to catch a plugin that never finishes, so a generous one is safe.
+for (const timer of [ConfigReady, InitReady, SchemaReady, CommandsReady, KeymapReady, ParserReady,
+  SerializerReady, EditorStateReady, PasteRulesReady, EditorViewReady]) timer.timeout = 5 * 60 * 1000;
+
+// Milkdown's heading-id plugin gives every heading its id after the document loads, one step per
+// heading in a single transaction. Each step copies the document's top-level list, so a file with
+// thousands of headings froze while opening. Giving the parsed document its ids up front (same
+// generator, same «-#2» numbering for repeats) leaves that plugin nothing to change.
+function withHeadingIds(doc, getId) {
+  const seen = {};
+  const walk = (node) => {
+    if (node.type.name === 'heading') {
+      if (!node.textContent.trim()) return node;
+      let id = getId(node);
+      if (seen[id]) { seen[id] += 1; id += `-#${seen[id]}`; } else seen[id] = 1;
+      return node.attrs.id === id ? node : node.type.create({ ...node.attrs, id }, node.content, node.marks);
+    }
+    if (node.isTextblock || node.isLeaf) return node;
+    let changed = false;
+    const kids = [];
+    node.forEach((child) => { const n = walk(child); if (n !== child) changed = true; kids.push(n); });
+    return changed ? node.copy(Fragment.from(kids)) : node;
+  };
+  return walk(doc);
+}
+const presetHeadingIds = (ctx) => ctx.update(editorStateOptionsCtx, (prev) => (options) => {
+  const out = prev(options);
+  return out.doc ? { ...out, doc: withHeadingIds(out.doc, ctx.get(headingIdGenerator.key)) } : out;
+});
 import { Plugin, PluginKey, TextSelection } from '@milkdown/kit/prose/state';
 import { Decoration, DecorationSet } from '@milkdown/kit/prose/view';
 import { closeHistory } from '@milkdown/kit/prose/history';
@@ -355,6 +393,7 @@ export async function createEditor(root, markdownText, hooks) {
       },
     },
   });
+  crepe.editor.config(presetHeadingIds);
   crepe.editor.use(wordUndo).use(dirPlugin).use(focusPlugin).use(autoPair).use(pairBackspace).use(pasteBehaviour).use(ltrIslands).use(pmSearchPlugin).use(noPointerScroll)
     .use(naturalAlign(tableCellSchema)).use(naturalAlign(tableHeaderSchema)).use(textColorPlugins);
   for (const p of hooks.plugins || []) crepe.editor.use(p);
